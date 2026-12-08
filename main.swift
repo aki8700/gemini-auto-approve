@@ -9,95 +9,145 @@ let approveLabels: Set<String> = [
     "許可", "今回のみ許可", "このチャットを許可",
     "Allow", "Allow once", "Allow for this chat",
 ]
+// Buttons append a shortcut hint: "許可、キーボード ショートカットは Command+Return キー".
+func isApprove(_ label: String) -> Bool {
+    let name = label.components(separatedBy: "、").first!.components(separatedBy: ", ").first!
+    return approveLabels.contains(name)
+}
+
 // Sidebar rows carry the task status as a label suffix, e.g. "タイトル、要確認".
 let badgeLabels = ["要確認", "Needs attention"]
 
-func hasBadge(_ label: String) -> Bool {
-    badgeLabels.contains { label == $0 || label.hasSuffix("、" + $0) || label.hasSuffix(", " + $0) }
+/// The conversation title of a sidebar label that ends in a badge, or nil.
+func waitingTitle(_ label: String) -> String? {
+    for badge in badgeLabels {
+        for separator in ["、", ", "] where label.hasSuffix(separator + badge) {
+            return String(label.dropLast(separator.count + badge.count))
+        }
+    }
+    return nil
 }
 
 let badgeCooldown: TimeInterval = 30
 
-struct Node {
-    let element: AXUIElement
+// Every AX call is served on Gemini's main thread, and a busy chat holds ~1000 elements
+// (a full walk measured 17-20 s). So each element costs one round trip, and searches stop early.
+struct Element {
+    let ref: AXUIElement
     let role: String
     let labels: [String]
-    let depth: Int
-    let inSidebar: Bool
-}
+    let children: [AXUIElement]
 
-func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
-    var value: AnyObject?
-    AXUIElementCopyAttributeValue(element, name as CFString, &value)
-    return value
-}
+    static let fetched = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXChildrenAttribute] as CFArray
 
-func labels(of element: AXUIElement) -> [String] {
-    [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute]
-        .compactMap { attribute(element, $0) as? String }
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-}
-
-func walk(_ element: AXUIElement, depth: Int = 0, inSidebar: Bool = false, into nodes: inout [Node]) {
-    let role = attribute(element, kAXRoleAttribute) as? String ?? ""
-    guard depth < 60, role != kAXMenuBarRole else { return }
-    nodes.append(Node(element: element, role: role, labels: labels(of: element), depth: depth, inSidebar: inSidebar))
-    for child in (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
-        walk(child, depth: depth + 1, inSidebar: inSidebar || role == kAXOutlineRole, into: &nodes)
+    init?(_ ref: AXUIElement) {
+        var values: CFArray?
+        AXUIElementCopyMultipleAttributeValues(ref, Element.fetched, [], &values)
+        guard let v = values as? [AnyObject], v.count == 5, let role = v[0] as? String else { return nil }
+        self.ref = ref
+        self.role = role
+        labels = v[1...3].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        children = (v[4] as? [AXUIElement]) ?? []
     }
 }
 
-func snapshot() -> [Node]? {
-    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { return nil }
-    var nodes: [Node] = []
-    walk(AXUIElementCreateApplication(app.processIdentifier), into: &nodes)
-    return nodes
+/// Depth-first search that never enters `skip` subtrees and returns the first match.
+func find(_ ref: AXUIElement, reversed: Bool = false, skip: (Element) -> Bool = { _ in false }, depth: Int = 0,
+          where match: (Element) -> Bool) -> Element? {
+    guard depth < 60, let e = Element(ref), !skip(e) else { return nil }
+    if match(e) { return e }
+    for child in reversed ? e.children.reversed() : e.children {
+        if let hit = find(child, reversed: reversed, skip: skip, depth: depth + 1, where: match) { return hit }
+    }
+    return nil
 }
 
-func actions(of element: AXUIElement) -> [String] {
-    var names: CFArray?
-    AXUIElementCopyActionNames(element, &names)
-    return (names as? [String]) ?? []
+func visit(_ ref: AXUIElement, depth: Int = 0, _ body: (Element, Int) -> Void) {
+    guard depth < 60, let e = Element(ref), e.role != kAXMenuBarRole else { return }
+    body(e, depth)
+    for child in e.children { visit(child, depth: depth + 1, body) }
+}
+
+func values(_ ref: AXUIElement, _ names: [String]) -> [AnyObject]? {
+    var result: CFArray?
+    AXUIElementCopyMultipleAttributeValues(ref, names as CFArray, [], &result)
+    guard let v = result as? [AnyObject], v.count == names.count else { return nil }
+    return v
+}
+
+/// Sidebar rows waiting for the user. Reading a row button's children or value costs ~0.1 s
+/// each on Gemini's side, so buttons are read for role and description only and never entered.
+func waitingRows(in ref: AXUIElement, depth: Int = 0) -> [(ref: AXUIElement, title: String)] {
+    guard depth < 8, let v = values(ref, [kAXRoleAttribute, kAXDescriptionAttribute]) else { return [] }
+    if v[0] as? String == kAXButtonRole {
+        return (v[1] as? String).flatMap(waitingTitle).map { [(ref, $0)] } ?? []
+    }
+    let children = values(ref, [kAXChildrenAttribute])?.first as? [AXUIElement] ?? []
+    return children.flatMap { waitingRows(in: $0, depth: depth + 1) }
+}
+
+/// Title of the conversation shown in the main window ("Gemini - <title>").
+func openTitle(_ app: AXUIElement) -> String? {
+    guard let window = values(app, [kAXMainWindowAttribute])?.first,
+          let title = values(window as! AXUIElement, [kAXTitleAttribute])?.first as? String else { return nil }
+    return title.hasPrefix("Gemini - ") ? String(title.dropFirst("Gemini - ".count)) : title
+}
+
+func geminiApp() -> AXUIElement? {
+    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+        .map { AXUIElementCreateApplication($0.processIdentifier) }
+}
+
+func press(_ e: AXUIElement) -> String {
+    let result = AXUIElementPerformAction(e, kAXPressAction as CFString)
+    return result == .success ? "ok" : "error \(result.rawValue)"
 }
 
 func log(_ message: String) {
-    let stamp = ISO8601DateFormatter().string(from: Date())
-    print("\(stamp) \(message)")
+    print("\(ISO8601DateFormatter().string(from: Date())) \(message)")
     fflush(stdout)
 }
 
 func run(interval: TimeInterval, dryRun: Bool) {
-    var badgeClickedAt: [String: Date] = [:]
+    var sidebar: AXUIElement?
+    var openedAt: [String: Date] = [:]
+    let skipped = { (e: Element) in e.role == kAXMenuBarRole || e.role == kAXOutlineRole }
     log("watching \(bundleID) every \(interval)s\(dryRun ? " (dry run)" : "")")
     while true {
         defer { Thread.sleep(forTimeInterval: interval) }
-        guard let nodes = snapshot() else { continue }
+        guard let app = geminiApp() else { sidebar = nil; continue }
+        if sidebar.flatMap({ values($0, [kAXRoleAttribute])?.first as? String }) != kAXOutlineRole {
+            sidebar = find(app, skip: { $0.role == kAXMenuBarRole }) { $0.role == kAXOutlineRole }?.ref
+        }
+        guard let sidebar else { continue }
+        let waiting = waitingRows(in: sidebar)
+        guard !waiting.isEmpty else { continue }
 
-        if let button = nodes.first(where: { !$0.inSidebar && $0.role == kAXButtonRole && $0.labels.contains(where: approveLabels.contains) }) {
-            let label = button.labels.first(where: approveLabels.contains)!
-            let result = dryRun ? .success : AXUIElementPerformAction(button.element, kAXPressAction as CFString)
-            log("approve \"\(label)\" -> \(result == .success ? "ok" : "error \(result.rawValue)")")
-            continue
+        // Search the chat only when it is a waiting one: walking a long chat takes seconds,
+        // while the confirmation card sits at its end, so a reversed search hits it at once.
+        if let open = openTitle(app), waiting.contains(where: { $0.title == open }) {
+            if let button = find(app, reversed: true, skip: skipped,
+                                 where: { $0.role == kAXButtonRole && $0.labels.contains(where: isApprove) }) {
+                let label = button.labels.first(where: isApprove)!
+                log("approve \"\(label)\" in \"\(open)\" -> \(dryRun ? "dry run" : press(button.ref))")
+                continue
+            }
         }
 
         let now = Date()
-        badgeClickedAt = badgeClickedAt.filter { now.timeIntervalSince($0.value) < badgeCooldown }
-        for row in nodes where row.inSidebar && row.role == kAXButtonRole {
-            guard let label = row.labels.first(where: hasBadge), badgeClickedAt[label] == nil else { continue }
-            badgeClickedAt[label] = now
-            let result = dryRun ? .success : AXUIElementPerformAction(row.element, kAXPressAction as CFString)
-            log("open \"\(label)\" -> \(result == .success ? "ok" : "error \(result.rawValue)")")
-            break
+        openedAt = openedAt.filter { now.timeIntervalSince($0.value) < badgeCooldown }
+        if let row = waiting.first(where: { openedAt[$0.title] == nil }) {
+            openedAt[row.title] = now
+            log("open \"\(row.title)\" -> \(dryRun ? "dry run" : press(row.ref))")
         }
     }
 }
 
 func dump() {
-    guard let nodes = snapshot() else { fatalError("Gemini is not running") }
-    for node in nodes where !node.labels.isEmpty || node.role == kAXButtonRole {
-        let indent = String(repeating: " ", count: node.depth)
-        print("\(indent)\(node.role) \(node.labels.map { String($0.prefix(80)) }) \(actions(of: node.element))")
+    guard let app = geminiApp() else { fatalError("Gemini is not running") }
+    visit(app) { e, depth in
+        guard !e.labels.isEmpty || e.role == kAXButtonRole else { return }
+        print("\(String(repeating: " ", count: depth))\(e.role) \(e.labels.map { String($0.prefix(80)) })")
     }
 }
 
