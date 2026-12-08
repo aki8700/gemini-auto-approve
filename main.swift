@@ -51,15 +51,21 @@ struct Element {
     }
 }
 
-/// Depth-first search that never enters `skip` subtrees and returns the first match.
-func find(_ ref: AXUIElement, reversed: Bool = false, skip: (Element) -> Bool = { _ in false }, depth: Int = 0,
+/// Depth-first search that never enters `skip` subtrees, reads at most `budget` elements,
+/// and returns the first match.
+func find(_ ref: AXUIElement, reversed: Bool = false, budget: Int = .max, skip: (Element) -> Bool = { _ in false },
           where match: (Element) -> Bool) -> Element? {
-    guard depth < 60, let e = Element(ref), !skip(e) else { return nil }
-    if match(e) { return e }
-    for child in reversed ? e.children.reversed() : e.children {
-        if let hit = find(child, reversed: reversed, skip: skip, depth: depth + 1, where: match) { return hit }
+    var left = budget
+    func search(_ ref: AXUIElement, _ depth: Int) -> Element? {
+        left -= 1
+        guard left >= 0, depth < 60, let e = Element(ref), !skip(e) else { return nil }
+        if match(e) { return e }
+        for child in reversed ? e.children.reversed() : e.children {
+            if let hit = search(child, depth + 1) { return hit }
+        }
+        return nil
     }
-    return nil
+    return search(ref, 0)
 }
 
 func visit(_ ref: AXUIElement, depth: Int = 0, _ body: (Element, Int) -> Void) {
@@ -75,15 +81,20 @@ func values(_ ref: AXUIElement, _ names: [String]) -> [AnyObject]? {
     return v
 }
 
-/// Sidebar rows waiting for the user. Reading a row button's children or value costs ~0.1 s
-/// each on Gemini's side, so buttons are read for role and description only and never entered.
-func waitingRows(in ref: AXUIElement, depth: Int = 0) -> [(ref: AXUIElement, title: String)] {
-    guard depth < 8, let v = values(ref, [kAXRoleAttribute, kAXDescriptionAttribute]) else { return [] }
-    if v[0] as? String == kAXButtonRole {
-        return (v[1] as? String).flatMap(waitingTitle).map { [(ref, $0)] } ?? []
+/// Visible sidebar rows waiting for the user. The outline holds ~300 rows and reading a row
+/// button's children costs ~0.1 s on Gemini's side, so only visible rows are read (~10 ms),
+/// and buttons are read for role and description and never entered.
+func waitingRows(in outline: AXUIElement) -> [(ref: AXUIElement, title: String)] {
+    func scan(_ ref: AXUIElement, _ depth: Int) -> [(ref: AXUIElement, title: String)] {
+        guard depth < 4, let v = values(ref, [kAXRoleAttribute, kAXDescriptionAttribute]) else { return [] }
+        if v[0] as? String == kAXButtonRole {
+            return (v[1] as? String).flatMap(waitingTitle).map { [(ref, $0)] } ?? []
+        }
+        let children = values(ref, [kAXChildrenAttribute])?.first as? [AXUIElement] ?? []
+        return children.flatMap { scan($0, depth + 1) }
     }
-    let children = values(ref, [kAXChildrenAttribute])?.first as? [AXUIElement] ?? []
-    return children.flatMap { waitingRows(in: $0, depth: depth + 1) }
+    let rows = values(outline, [kAXVisibleRowsAttribute])?.first as? [AXUIElement] ?? []
+    return rows.flatMap { scan($0, 0) }
 }
 
 /// Title of the conversation shown in the main window ("Gemini - <title>").
@@ -112,6 +123,18 @@ func run(interval: TimeInterval, dryRun: Bool) {
     var sidebar: AXUIElement?
     var openedAt: [String: Date] = [:]
     let skipped = { (e: Element) in e.role == kAXMenuBarRole || e.role == kAXOutlineRole }
+    // The confirmation card sits at the end of the open chat, so a reversed search reaches it
+    // within a few hundred elements; the budget keeps a long chat without a card cheap.
+    func approveButton(_ app: AXUIElement) -> Element? {
+        find(app, reversed: true, budget: 400, skip: skipped) { $0.role == kAXButtonRole && $0.labels.contains(where: isApprove) }
+    }
+    func approve(_ app: AXUIElement) -> Bool {
+        guard let button = approveButton(app) else { return false }
+        let label = button.labels.first(where: isApprove)!
+        log("approve \"\(label)\" in \"\(openTitle(app) ?? "?")\" -> \(dryRun ? "dry run" : press(button.ref))")
+        return true
+    }
+
     log("watching \(bundleID) every \(interval)s\(dryRun ? " (dry run)" : "")")
     while true {
         defer { Thread.sleep(forTimeInterval: interval) }
@@ -120,25 +143,24 @@ func run(interval: TimeInterval, dryRun: Bool) {
             sidebar = find(app, skip: { $0.role == kAXMenuBarRole }) { $0.role == kAXOutlineRole }?.ref
         }
         guard let sidebar else { continue }
+        // Idle cost per cycle: visible sidebar rows and the window title, ~10 ms.
         let waiting = waitingRows(in: sidebar)
         guard !waiting.isEmpty else { continue }
-
-        // Search the chat only when it is a waiting one: walking a long chat takes seconds,
-        // while the confirmation card sits at its end, so a reversed search hits it at once.
-        if let open = openTitle(app), waiting.contains(where: { $0.title == open }) {
-            if let button = find(app, reversed: true, skip: skipped,
-                                 where: { $0.role == kAXButtonRole && $0.labels.contains(where: isApprove) }) {
-                let label = button.labels.first(where: isApprove)!
-                log("approve \"\(label)\" in \"\(open)\" -> \(dryRun ? "dry run" : press(button.ref))")
-                continue
-            }
-        }
+        let open = openTitle(app)
+        if waiting.contains(where: { $0.title == open }), approve(app) { continue }
 
         let now = Date()
         openedAt = openedAt.filter { now.timeIntervalSince($0.value) < badgeCooldown }
-        if let row = waiting.first(where: { openedAt[$0.title] == nil }) {
-            openedAt[row.title] = now
-            log("open \"\(row.title)\" -> \(dryRun ? "dry run" : press(row.ref))")
+        guard let row = waiting.first(where: { openedAt[$0.title] == nil && $0.title != open }) else { continue }
+
+        openedAt[row.title] = now
+        // Pressing a row opens the chat but reports kAXErrorAttributeUnsupported (-25205).
+        log("open \"\(row.title)\" -> \(dryRun ? "dry run" : press(row.ref))")
+        guard !dryRun else { continue }
+        // Wait for the card to render instead of the next full cycle.
+        for _ in 0..<30 {
+            Thread.sleep(forTimeInterval: 0.3)
+            if approve(app) { break }
         }
     }
 }
